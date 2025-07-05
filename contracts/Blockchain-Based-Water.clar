@@ -7,6 +7,11 @@
 (define-constant ERR_LEASE_ACTIVE (err u105))
 (define-constant ERR_INVALID_DURATION (err u106))
 (define-constant ERR_SELF_TRANSFER (err u107))
+(define-constant ERR_NO_REWARDS (err u108))
+(define-constant ERR_ALREADY_CLAIMED (err u109))
+(define-constant EFFICIENCY_THRESHOLD u80)
+(define-constant REWARD_MULTIPLIER u5)
+
 
 (define-fungible-token water-token)
 
@@ -192,4 +197,88 @@
 
 (define-read-only (get-contract-owner)
   (ok CONTRACT_OWNER)
+)
+
+(define-map efficiency-rewards
+  principal
+  {
+    total-saved: uint,
+    last-claim-block: uint,
+    efficiency-score: uint,
+    rewards-earned: uint
+  }
+)
+
+(define-map monthly-usage
+  {user: principal, month: uint}
+  {allocated: uint, used: uint, efficiency: uint}
+)
+
+(define-data-var reward-pool uint u10000)
+
+(define-public (update-efficiency-score (user principal) (allocated uint) (used uint))
+  (let (
+    (current-month (/ stacks-block-height u4320))
+    (efficiency-percentage (if (> allocated u0) (/ (* (- allocated used) u100) allocated) u0))
+    (saved-amount (if (> allocated used) (- allocated used) u0))
+    (existing-rewards (default-to {total-saved: u0, last-claim-block: u0, efficiency-score: u0, rewards-earned: u0}
+                                  (map-get? efficiency-rewards user)))
+  )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-set monthly-usage {user: user, month: current-month} {
+      allocated: allocated,
+      used: used,
+      efficiency: efficiency-percentage
+    })
+    (map-set efficiency-rewards user {
+      total-saved: (+ (get total-saved existing-rewards) saved-amount),
+      last-claim-block: (get last-claim-block existing-rewards),
+      efficiency-score: efficiency-percentage,
+      rewards-earned: (get rewards-earned existing-rewards)
+    })
+    (ok true)
+  )
+)
+
+(define-public (claim-efficiency-rewards)
+  (let (
+    (user-rewards (unwrap! (map-get? efficiency-rewards tx-sender) ERR_NO_REWARDS))
+    (current-block stacks-block-height)
+    (blocks-since-claim (- current-block (get last-claim-block user-rewards)))
+    (reward-amount (if (>= (get efficiency-score user-rewards) EFFICIENCY_THRESHOLD)
+                      (/ (* (get total-saved user-rewards) REWARD_MULTIPLIER) u100)
+                      u0))
+  )
+    (asserts! (> reward-amount u0) ERR_NO_REWARDS)
+    (asserts! (> blocks-since-claim u1440) ERR_ALREADY_CLAIMED)
+    (asserts! (>= (var-get reward-pool) reward-amount) ERR_INSUFFICIENT_BALANCE)
+    (try! (ft-mint? water-token reward-amount tx-sender))
+    (var-set reward-pool (- (var-get reward-pool) reward-amount))
+    (map-set efficiency-rewards tx-sender (merge user-rewards {
+      last-claim-block: current-block,
+      rewards-earned: (+ (get rewards-earned user-rewards) reward-amount)
+    }))
+    (ok reward-amount)
+  )
+)
+
+(define-read-only (get-efficiency-rewards (user principal))
+  (ok (map-get? efficiency-rewards user))
+)
+
+(define-read-only (get-monthly-usage (user principal) (month uint))
+  (ok (map-get? monthly-usage {user: user, month: month}))
+)
+
+(define-read-only (calculate-potential-rewards (user principal))
+  (match (map-get? efficiency-rewards user)
+    user-rewards (if (>= (get efficiency-score user-rewards) EFFICIENCY_THRESHOLD)
+                    (ok (/ (* (get total-saved user-rewards) REWARD_MULTIPLIER) u100))
+                    (ok u0))
+    (ok u0)
+  )
+)
+
+(define-read-only (get-reward-pool)
+  (ok (var-get reward-pool))
 )
