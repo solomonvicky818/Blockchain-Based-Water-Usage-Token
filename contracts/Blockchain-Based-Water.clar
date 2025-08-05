@@ -12,6 +12,13 @@
 (define-constant EFFICIENCY_THRESHOLD u80)
 (define-constant REWARD_MULTIPLIER u5)
 
+(define-constant ERR_REPORT_NOT_FOUND (err u200))
+(define-constant ERR_ALREADY_VOTED (err u201))
+(define-constant ERR_INSUFFICIENT_STAKE (err u202))
+(define-constant ERR_VOTING_CLOSED (err u203))
+(define-constant VOTING_PERIOD u1440)
+(define-constant MIN_STAKE u100)
+
 
 (define-fungible-token water-token)
 
@@ -281,4 +288,180 @@
 
 (define-read-only (get-reward-pool)
   (ok (var-get reward-pool))
+)
+
+
+(define-map quality-reports
+  uint
+  {
+    reporter: principal,
+    location: (string-ascii 50),
+    ph-level: uint,
+    turbidity: uint,
+    chlorine: uint,
+    timestamp: uint,
+    verified: bool,
+    votes-for: uint,
+    votes-against: uint,
+    total-stake: uint
+  }
+)
+
+(define-map quality-votes
+  {report-id: uint, voter: principal}
+  {vote: bool, stake: uint}
+)
+
+(define-map quality-badges
+  principal
+  {
+    bronze: bool,
+    silver: bool,
+    gold: bool,
+    reports-submitted: uint,
+    verified-reports: uint
+  }
+)
+
+(define-map location-quality
+  (string-ascii 50)
+  {
+    average-ph: uint,
+    average-turbidity: uint,
+    average-chlorine: uint,
+    total-reports: uint,
+    quality-score: uint
+  }
+)
+
+(define-data-var next-report-id uint u1)
+
+(define-public (submit-quality-report (location (string-ascii 50)) (ph-level uint) (turbidity uint) (chlorine uint))
+  (let ((report-id (var-get next-report-id)))
+    (asserts! (and (<= ph-level u1400) (<= turbidity u1000) (<= chlorine u500)) ERR_INVALID_AMOUNT)
+    (map-set quality-reports report-id {
+      reporter: tx-sender,
+      location: location,
+      ph-level: ph-level,
+      turbidity: turbidity,
+      chlorine: chlorine,
+      timestamp: stacks-block-height,
+      verified: false,
+      votes-for: u0,
+      votes-against: u0,
+      total-stake: u0
+    })
+    (var-set next-report-id (+ report-id u1))
+    (ok report-id)
+  )
+)
+
+(define-public (vote-on-report (report-id uint) (vote bool) (stake uint))
+  (let (
+    (report-info (unwrap! (map-get? quality-reports report-id) ERR_REPORT_NOT_FOUND))
+    (vote-key {report-id: report-id, voter: tx-sender})
+  )
+    (asserts! (>= stake MIN_STAKE) ERR_INSUFFICIENT_STAKE)
+    (asserts! (>= (ft-get-balance water-token tx-sender) stake) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (< (- stacks-block-height (get timestamp report-info)) VOTING_PERIOD) ERR_VOTING_CLOSED)
+    (asserts! (is-none (map-get? quality-votes vote-key)) ERR_ALREADY_VOTED)
+    (try! (ft-transfer? water-token stake tx-sender (as-contract tx-sender)))
+    (map-set quality-votes vote-key {vote: vote, stake: stake})
+    (map-set quality-reports report-id (merge report-info {
+      votes-for: (if vote (+ (get votes-for report-info) u1) (get votes-for report-info)),
+      votes-against: (if vote (get votes-against report-info) (+ (get votes-against report-info) u1)),
+      total-stake: (+ (get total-stake report-info) stake)
+    }))
+    (ok true)
+  )
+)
+
+(define-public (finalize-report (report-id uint))
+  (let (
+    (report-info (unwrap! (map-get? quality-reports report-id) ERR_REPORT_NOT_FOUND))
+    (is-verified (> (get votes-for report-info) (get votes-against report-info)))
+  )
+    (asserts! (>= (- stacks-block-height (get timestamp report-info)) VOTING_PERIOD) ERR_VOTING_CLOSED)
+    (map-set quality-reports report-id {
+      reporter: (get reporter report-info),
+      location: (get location report-info), 
+      ph-level: (get ph-level report-info),
+      turbidity: (get turbidity report-info),
+      chlorine: (get chlorine report-info),
+      timestamp: (get timestamp report-info),
+      verified: is-verified,
+      votes-for: (get votes-for report-info),
+      votes-against: (get votes-against report-info),
+      total-stake: (get total-stake report-info)
+    })
+    (let ((badge-ok (unwrap-panic (update-reporter-badge (get reporter report-info) is-verified))))
+      (if is-verified
+        (let ((location-ok (unwrap-panic (update-location-quality report-info))))
+          (ok is-verified)
+        )
+        (ok is-verified)
+      )
+    )
+  )
+)
+
+(define-private (update-location-quality (report {reporter: principal, location: (string-ascii 50), ph-level: uint, turbidity: uint, chlorine: uint, timestamp: uint, verified: bool, votes-for: uint, votes-against: uint, total-stake: uint}))
+  (let (
+    (existing-quality (default-to {average-ph: u0, average-turbidity: u0, average-chlorine: u0, total-reports: u0, quality-score: u0}
+                                  (map-get? location-quality (get location report))))
+    (new-total (+ (get total-reports existing-quality) u1))
+    (new-avg-ph (/ (+ (* (get average-ph existing-quality) (get total-reports existing-quality)) (get ph-level report)) new-total))
+    (new-avg-turbidity (/ (+ (* (get average-turbidity existing-quality) (get total-reports existing-quality)) (get turbidity report)) new-total))
+    (new-avg-chlorine (/ (+ (* (get average-chlorine existing-quality) (get total-reports existing-quality)) (get chlorine report)) new-total))
+    (quality-score (calculate-quality-score new-avg-ph new-avg-turbidity new-avg-chlorine))
+  )
+    (map-set location-quality (get location report) {
+      average-ph: new-avg-ph,
+      average-turbidity: new-avg-turbidity,
+      average-chlorine: new-avg-chlorine,
+      total-reports: new-total,
+      quality-score: quality-score
+    })
+    (ok true)
+  )
+)
+
+(define-private (update-reporter-badge (reporter principal) (verified bool))
+  (let (
+    (existing-badge (default-to {bronze: false, silver: false, gold: false, reports-submitted: u0, verified-reports: u0}
+                                (map-get? quality-badges reporter)))
+    (new-submitted (+ (get reports-submitted existing-badge) u1))
+    (new-verified (if verified (+ (get verified-reports existing-badge) u1) (get verified-reports existing-badge)))
+  )
+    (map-set quality-badges reporter {
+      bronze: (or (get bronze existing-badge) (>= new-verified u5)),
+      silver: (or (get silver existing-badge) (>= new-verified u15)),
+      gold: (or (get gold existing-badge) (>= new-verified u30)),
+      reports-submitted: new-submitted,
+      verified-reports: new-verified
+    })
+    (ok true)
+  )
+)
+
+(define-private (calculate-quality-score (ph uint) (turbidity uint) (chlorine uint))
+  (let (
+    (ph-score (if (and (>= ph u650) (<= ph u850)) u100 u50))
+    (turbidity-score (if (<= turbidity u100) u100 u50))
+    (chlorine-score (if (and (>= chlorine u20) (<= chlorine u400)) u100 u50))
+  )
+    (/ (+ ph-score turbidity-score chlorine-score) u3)
+  )
+)
+
+(define-read-only (get-quality-report (report-id uint))
+  (ok (map-get? quality-reports report-id))
+)
+
+(define-read-only (get-location-quality (location (string-ascii 50)))
+  (ok (map-get? location-quality location))
+)
+
+(define-read-only (get-user-badge (user principal))
+  (ok (map-get? quality-badges user))
 )
