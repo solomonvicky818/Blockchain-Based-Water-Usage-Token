@@ -19,6 +19,14 @@
 (define-constant VOTING_PERIOD u1440)
 (define-constant MIN_STAKE u100)
 
+(define-constant PREMIUM_RATE u15)
+(define-constant PAYOUT_MULTIPLIER u200)
+(define-constant POLICY_DURATION u4320)
+(define-constant ERR_POLICY_NOT_FOUND (err u300))
+(define-constant ERR_POLICY_EXPIRED (err u301))
+(define-constant ERR_CLAIM_ALREADY_MADE (err u302))
+(define-constant ERR_NO_DROUGHT_DECLARED (err u303))
+
 
 (define-fungible-token water-token)
 
@@ -464,4 +472,106 @@
 
 (define-read-only (get-user-badge (user principal))
   (ok (map-get? quality-badges user))
+)
+
+
+(define-map insurance-policies
+  uint
+  {
+    holder: principal,
+    coverage-amount: uint,
+    premium-paid: uint,
+    start-block: uint,
+    end-block: uint,
+    active: bool,
+    claimed: bool
+  }
+)
+
+(define-map drought-declarations
+  uint
+  {
+    declared-block: uint,
+    severity-level: uint,
+    affected-locations: (list 10 (string-ascii 50)),
+    active: bool
+  }
+)
+
+(define-data-var next-policy-id uint u1)
+(define-data-var next-drought-id uint u1)
+(define-data-var insurance-pool uint u50000)
+
+(define-public (purchase-insurance (coverage-amount uint))
+  (let (
+    (policy-id (var-get next-policy-id))
+    (premium-cost (/ (* coverage-amount PREMIUM_RATE) u100))
+    (current-block stacks-block-height)
+  )
+    (asserts! (> coverage-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (ft-get-balance water-token tx-sender) premium-cost) ERR_INSUFFICIENT_BALANCE)
+    (try! (ft-transfer? water-token premium-cost tx-sender (as-contract tx-sender)))
+    (var-set insurance-pool (+ (var-get insurance-pool) premium-cost))
+    (map-set insurance-policies policy-id {
+      holder: tx-sender,
+      coverage-amount: coverage-amount,
+      premium-paid: premium-cost,
+      start-block: current-block,
+      end-block: (+ current-block POLICY_DURATION),
+      active: true,
+      claimed: false
+    })
+    (var-set next-policy-id (+ policy-id u1))
+    (ok policy-id)
+  )
+)
+
+(define-public (declare-drought (severity-level uint) (locations (list 10 (string-ascii 50))))
+  (let ((drought-id (var-get next-drought-id)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (and (>= severity-level u1) (<= severity-level u5)) ERR_INVALID_AMOUNT)
+    (map-set drought-declarations drought-id {
+      declared-block: stacks-block-height,
+      severity-level: severity-level,
+      affected-locations: locations,
+      active: true
+    })
+    (var-set next-drought-id (+ drought-id u1))
+    (ok drought-id)
+  )
+)
+
+(define-public (claim-insurance (policy-id uint) (drought-id uint))
+  (let (
+    (policy-info (unwrap! (map-get? insurance-policies policy-id) ERR_POLICY_NOT_FOUND))
+    (drought-info (unwrap! (map-get? drought-declarations drought-id) ERR_NO_DROUGHT_DECLARED))
+    (payout-amount (/ (* (get coverage-amount policy-info) (get severity-level drought-info) PAYOUT_MULTIPLIER) u1000))
+  )
+    (asserts! (is-eq tx-sender (get holder policy-info)) ERR_UNAUTHORIZED)
+    (asserts! (get active policy-info) ERR_POLICY_EXPIRED)
+    (asserts! (not (get claimed policy-info)) ERR_CLAIM_ALREADY_MADE)
+    (asserts! (get active drought-info) ERR_NO_DROUGHT_DECLARED)
+    (asserts! (< stacks-block-height (get end-block policy-info)) ERR_POLICY_EXPIRED)
+    (asserts! (>= (var-get insurance-pool) payout-amount) ERR_INSUFFICIENT_BALANCE)
+    (try! (as-contract (ft-transfer? water-token payout-amount tx-sender (get holder policy-info))))
+    (var-set insurance-pool (- (var-get insurance-pool) payout-amount))
+    (map-set insurance-policies policy-id (merge policy-info {claimed: true}))
+    (ok payout-amount)
+  )
+)
+
+(define-read-only (get-insurance-policy (policy-id uint))
+  (ok (map-get? insurance-policies policy-id))
+)
+
+(define-read-only (get-drought-status (drought-id uint))
+  (ok (map-get? drought-declarations drought-id))
+)
+
+(define-read-only (get-insurance-pool-balance)
+  (ok (var-get insurance-pool))
+)
+
+(define-read-only (calculate-premium (coverage-amount uint))
+  (ok (/ (* coverage-amount PREMIUM_RATE) u100))
 )
