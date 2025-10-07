@@ -28,6 +28,15 @@
 (define-constant ERR_NO_DROUGHT_DECLARED (err u303))
 
 
+(define-data-var next-proposal-id uint u1)
+(define-data-var total-voting-power uint u0)
+(define-constant PROPOSAL_DURATION u720)
+(define-constant ERR_NOT_GOVERNOR (err u400))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u401))
+(define-constant ERR_PROPOSAL_EXPIRED (err u402))
+(define-constant ERR_ALREADY_EXECUTED (err u403))
+(define-constant ERR_INSUFFICIENT_VOTES (err u404))
+
 (define-fungible-token water-token)
 
 (define-map user-balances principal uint)
@@ -574,4 +583,106 @@
 
 (define-read-only (calculate-premium (coverage-amount uint))
   (ok (/ (* coverage-amount PREMIUM_RATE) u100))
+)
+
+
+(define-map governance-proposals
+  uint
+  {
+    proposer: principal,
+    proposal-type: (string-ascii 20),
+    target-token-id: uint,
+    new-allocation: uint,
+    new-owner: (optional principal),
+    executed: bool,
+    votes-for: uint,
+    votes-against: uint,
+    created-block: uint,
+    expiry-block: uint
+  }
+)
+
+(define-map proposal-votes
+  {proposal-id: uint, voter: principal}
+  bool
+)
+
+(define-map governors
+  principal
+  {voting-power: uint, active: bool}
+)
+
+(define-public (designate-governor (governor principal) (voting-power uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> voting-power u0) ERR_INVALID_AMOUNT)
+    (map-set governors governor {voting-power: voting-power, active: true})
+    (var-set total-voting-power (+ (var-get total-voting-power) voting-power))
+    (ok true)
+  )
+)
+
+(define-public (propose-allocation-change (token-id uint) (new-allocation uint))
+  (let (
+    (proposal-id (var-get next-proposal-id))
+    (governor-info (unwrap! (map-get? governors tx-sender) ERR_NOT_GOVERNOR))
+  )
+    (asserts! (get active governor-info) ERR_NOT_GOVERNOR)
+    (asserts! (is-some (map-get? water-rights token-id)) ERR_TOKEN_NOT_FOUND)
+    (map-set governance-proposals proposal-id {
+      proposer: tx-sender,
+      proposal-type: "allocation",
+      target-token-id: token-id,
+      new-allocation: new-allocation,
+      new-owner: none,
+      executed: false,
+      votes-for: u0,
+      votes-against: u0,
+      created-block: stacks-block-height,
+      expiry-block: (+ stacks-block-height PROPOSAL_DURATION)
+    })
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (support bool))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (governor-info (unwrap! (map-get? governors tx-sender) ERR_NOT_GOVERNOR))
+    (vote-key {proposal-id: proposal-id, voter: tx-sender})
+  )
+    (asserts! (get active governor-info) ERR_NOT_GOVERNOR)
+    (asserts! (< stacks-block-height (get expiry-block proposal)) ERR_PROPOSAL_EXPIRED)
+    (asserts! (is-none (map-get? proposal-votes vote-key)) ERR_ALREADY_VOTED)
+    (map-set proposal-votes vote-key support)
+    (map-set governance-proposals proposal-id (merge proposal {
+      votes-for: (if support (+ (get votes-for proposal) (get voting-power governor-info)) (get votes-for proposal)),
+      votes-against: (if support (get votes-against proposal) (+ (get votes-against proposal) (get voting-power governor-info)))
+    }))
+    (ok true)
+  )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (token-info (unwrap! (map-get? water-rights (get target-token-id proposal)) ERR_TOKEN_NOT_FOUND))
+    (required-votes (/ (* (var-get total-voting-power) u51) u100))
+  )
+    (asserts! (>= stacks-block-height (get expiry-block proposal)) ERR_PROPOSAL_EXPIRED)
+    (asserts! (not (get executed proposal)) ERR_ALREADY_EXECUTED)
+    (asserts! (>= (get votes-for proposal) required-votes) ERR_INSUFFICIENT_VOTES)
+    (map-set water-rights (get target-token-id proposal) (merge token-info {allocation: (get new-allocation proposal)}))
+    (map-set governance-proposals proposal-id (merge proposal {executed: true}))
+    (ok true)
+  )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (ok (map-get? governance-proposals proposal-id))
+)
+
+(define-read-only (get-governor-info (governor principal))
+  (ok (map-get? governors governor))
 )
