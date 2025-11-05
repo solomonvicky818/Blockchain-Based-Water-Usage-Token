@@ -686,3 +686,140 @@
 (define-read-only (get-governor-info (governor principal))
   (ok (map-get? governors governor))
 )
+
+
+(define-map marketplace-orders
+  uint
+  {
+    creator: principal,
+    order-type: (string-ascii 4),
+    amount: uint,
+    price-per-token: uint,
+    filled: uint,
+    escrowed-stx: uint,
+    escrowed-tokens: uint,
+    active: bool,
+    created-block: uint
+  }
+)
+
+(define-map user-order-history
+  principal
+  {total-orders: uint, total-volume: uint}
+)
+
+(define-data-var next-order-id uint u1)
+(define-data-var marketplace-fee-rate uint u2)
+(define-data-var collected-fees uint u0)
+
+(define-constant ERR_ORDER_NOT_FOUND (err u500))
+(define-constant ERR_INVALID_ORDER_TYPE (err u501))
+(define-constant ERR_ORDER_INACTIVE (err u502))
+(define-constant ERR_INSUFFICIENT_LIQUIDITY (err u503))
+(define-constant ERR_INVALID_FILL_AMOUNT (err u504))
+
+(define-public (create-sell-order (amount uint) (price-per-token uint))
+  (let ((order-id (var-get next-order-id)))
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> price-per-token u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (ft-get-balance water-token tx-sender) amount) ERR_INSUFFICIENT_BALANCE)
+    (try! (ft-transfer? water-token amount tx-sender (as-contract tx-sender)))
+    (map-set marketplace-orders order-id {
+      creator: tx-sender,
+      order-type: "sell",
+      amount: amount,
+      price-per-token: price-per-token,
+      filled: u0,
+      escrowed-stx: u0,
+      escrowed-tokens: amount,
+      active: true,
+      created-block: stacks-block-height
+    })
+    (var-set next-order-id (+ order-id u1))
+    (ok order-id)
+  )
+)
+
+(define-public (create-buy-order (amount uint) (price-per-token uint))
+  (let (
+    (order-id (var-get next-order-id))
+    (total-stx (* amount price-per-token))
+  )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> price-per-token u0) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? total-stx tx-sender (as-contract tx-sender)))
+    (map-set marketplace-orders order-id {
+      creator: tx-sender,
+      order-type: "buy",
+      amount: amount,
+      price-per-token: price-per-token,
+      filled: u0,
+      escrowed-stx: total-stx,
+      escrowed-tokens: u0,
+      active: true,
+      created-block: stacks-block-height
+    })
+    (var-set next-order-id (+ order-id u1))
+    (ok order-id)
+  )
+)
+
+(define-public (fill-order (order-id uint) (fill-amount uint))
+  (let ((order (unwrap! (map-get? marketplace-orders order-id) ERR_ORDER_NOT_FOUND)))
+    (asserts! (get active order) ERR_ORDER_INACTIVE)
+    (asserts! (> fill-amount u0) ERR_INVALID_FILL_AMOUNT)
+    (asserts! (<= fill-amount (- (get amount order) (get filled order))) ERR_INVALID_FILL_AMOUNT)
+    (ok (if (is-eq (get order-type order) "sell")
+      (fill-sell-order order order-id fill-amount)
+      (fill-buy-order order order-id fill-amount)
+    ))
+  )
+)
+
+(define-private (fill-sell-order (order {creator: principal, order-type: (string-ascii 4), amount: uint, price-per-token: uint, filled: uint, escrowed-stx: uint, escrowed-tokens: uint, active: bool, created-block: uint}) (order-id uint) (fill-amount uint))
+  (begin
+    (unwrap-panic (stx-transfer? (* fill-amount (get price-per-token order)) tx-sender (get creator order)))
+    (unwrap-panic (as-contract (ft-transfer? water-token fill-amount tx-sender (get creator order))))
+    (map-set marketplace-orders order-id (merge order {
+      filled: (+ (get filled order) fill-amount),
+      active: (< (+ (get filled order) fill-amount) (get amount order))
+    }))
+    true
+  )
+)
+
+(define-private (fill-buy-order (order {creator: principal, order-type: (string-ascii 4), amount: uint, price-per-token: uint, filled: uint, escrowed-stx: uint, escrowed-tokens: uint, active: bool, created-block: uint}) (order-id uint) (fill-amount uint))
+  (begin
+    (unwrap-panic (ft-transfer? water-token fill-amount tx-sender (get creator order)))
+    (unwrap-panic (as-contract (stx-transfer? (* fill-amount (get price-per-token order)) tx-sender (get creator order))))
+    (map-set marketplace-orders order-id (merge order {
+      filled: (+ (get filled order) fill-amount),
+      active: (< (+ (get filled order) fill-amount) (get amount order))
+    }))
+    true
+  )
+)
+
+(define-public (cancel-order (order-id uint))
+  (let ((order (unwrap! (map-get? marketplace-orders order-id) ERR_ORDER_NOT_FOUND)))
+    (asserts! (is-eq tx-sender (get creator order)) ERR_UNAUTHORIZED)
+    (asserts! (get active order) ERR_ORDER_INACTIVE)
+    (if (is-eq (get order-type order) "sell")
+      (try! (as-contract (ft-transfer? water-token (- (get escrowed-tokens order) (get filled order)) tx-sender (get creator order))))
+      (try! (as-contract (stx-transfer? (- (get escrowed-stx order) (* (get filled order) (get price-per-token order))) tx-sender (get creator order))))
+    )
+    (map-set marketplace-orders order-id (merge order {active: false}))
+    (ok true)
+  )
+)
+
+(define-read-only (get-order (order-id uint))
+  (ok (map-get? marketplace-orders order-id))
+)
+
+(define-read-only (get-order-remaining (order-id uint))
+  (match (map-get? marketplace-orders order-id)
+    order (ok (- (get amount order) (get filled order)))
+    ERR_ORDER_NOT_FOUND
+  )
+)
